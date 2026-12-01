@@ -3,13 +3,13 @@ import express from "express";
 import cors from "cors";
 import multer from "multer";
 import upload from "./config/upload.js";
+import cloudinary from "./config/cloudinary.js";
 
 const app = express();
 const port = process.env.PORT || 5000;
 
 app.use(cors());
 app.use(express.json());
-app.use("/uploads", express.static("uploads"));
 
 const recipes = [
   {
@@ -44,30 +44,74 @@ app.get("/api/recipes/:recipeId", (req, res) => {
   return res.json({ recipe });
 });
 
+// Check that the recipe exists before processing the upload.
 app.post(
   "/api/recipes/:recipeId/cover",
-  upload.single("image"),
-  (req, res) => {
+  (req, res, next) => {
     const recipe = recipes.find((item) => item.id === req.params.recipeId);
 
     if (!recipe) {
       return res.status(404).json({ message: "Recipe not found" });
     }
 
-    if (!req.file) {
-      return res.status(400).json({ message: "Cover image is required" });
+    req.recipe = recipe;
+    next();
+  },
+  upload.single("cover"),
+  async (req, res, next) => {
+    try {
+      if (!req.file) {
+        return res.status(400).json({ message: "Cover image is required" });
+      }
+
+      const recipe = req.recipe;
+      const oldPublicId = recipe.coverPublicId;
+
+      // Upload the image buffer to Cloudinary.
+      const uploadResult = await new Promise((resolve, reject) => {
+        const stream = cloudinary.uploader.upload_stream(
+          {
+            folder: "recipeshelf/covers",
+            resource_type: "image",
+          },
+          (error, result) => {
+            if (error) {
+              reject(error);
+            } else {
+              resolve(result);
+            }
+          }
+        );
+
+        stream.end(req.file.buffer);
+      });
+
+      // Save the new cover details first.
+      recipe.coverUrl = uploadResult.secure_url;
+      recipe.coverPublicId = uploadResult.public_id;
+
+      // Delete the old cover only after the new cover is saved.
+      if (oldPublicId && oldPublicId !== uploadResult.public_id) {
+        try {
+          await cloudinary.uploader.destroy(oldPublicId, {
+            resource_type: "image",
+          });
+        } catch (deleteError) {
+          console.error("Old cover deletion failed:", deleteError);
+        }
+      }
+
+      return res.status(201).json({
+        recipeId: recipe.id,
+        coverUrl: recipe.coverUrl,
+      });
+    } catch (error) {
+      next(error);
     }
-
-    const localUrl = `${req.protocol}://${req.get("host")}/uploads/${req.file.filename}`;
-    recipe.coverUrl = localUrl;
-
-    return res.status(201).json({
-      recipeId: recipe.id,
-      coverUrl: localUrl,
-    });
   }
 );
 
+// Centralized error handling.
 app.use((error, req, res, next) => {
   if (error instanceof multer.MulterError) {
     if (error.code === "LIMIT_FILE_SIZE") {
@@ -77,12 +121,15 @@ app.use((error, req, res, next) => {
     return res.status(400).json({ message: error.message });
   }
 
-  if (error.message === "Unsupported file") {
+  if (error.message === "Only JPG and PNG images are allowed") {
     return res.status(400).json({ message: error.message });
   }
 
-  console.error(error);
-  return res.status(500).json({ message: "Unexpected server error" });
+  console.error("Server error:", error);
+
+  return res.status(502).json({
+    message: "Image upload service failed",
+  });
 });
 
 app.listen(port, () => {
